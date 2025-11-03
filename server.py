@@ -1,5 +1,5 @@
 from fastmcp import FastMCP, Context
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 import os
 import logging
 import requests
@@ -351,6 +351,21 @@ def _fb_api_call(url: str, params: dict) -> Dict:
         response = requests.get(url, params=params, timeout=30)
         response.raise_for_status()
         return response.json()
+    except requests.exceptions.HTTPError as e:
+        # Try to parse error details from response
+        error_detail = str(e)
+        try:
+            error_json = response.json()
+            if 'error' in error_json:
+                error_detail = f"Facebook API Error {error_json['error'].get('code', 'Unknown')}: {error_json['error'].get('message', str(e))}"
+                if 'error_subcode' in error_json['error']:
+                    error_detail += f" (Subcode: {error_json['error']['error_subcode']})"
+                if 'error_user_title' in error_json['error']:
+                    error_detail += f" - {error_json['error']['error_user_title']}"
+        except:
+            pass
+        logger.error(f"Facebook API call failed: {error_detail}")
+        return {"error": error_detail, "url": url, "status_code": response.status_code}
     except requests.exceptions.RequestException as e:
         logger.error(f"Facebook API call failed: {str(e)}")
         return {"error": str(e), "url": url}
@@ -365,14 +380,28 @@ def _prepare_params(base_params: Dict[str, Any], **kwargs) -> Dict[str, Any]:
                        'special_ad_categories', 'objective', 
                        'buyer_guarantee_agreement_status'] and isinstance(value, (list, dict)):
                 params[key] = json.dumps(value)
-            elif key == 'fields' and isinstance(value, list):
-                 params[key] = ','.join(value)
-            elif key == 'action_attribution_windows' and isinstance(value, list):
-                 params[key] = ','.join(value)
-            elif key == 'action_breakdowns' and isinstance(value, list):
-                 params[key] = ','.join(value)
-            elif key == 'breakdowns' and isinstance(value, list):
-                 params[key] = ','.join(value)
+            elif key == 'fields':
+                # Accept both list and string formats
+                if isinstance(value, list):
+                    params[key] = ','.join(value)
+                elif isinstance(value, str):
+                    params[key] = value  # Already comma-separated string
+            elif key == 'action_attribution_windows':
+                if isinstance(value, list):
+                    params[key] = ','.join(value)
+                elif isinstance(value, str):
+                    params[key] = value
+            elif key == 'action_breakdowns':
+                if isinstance(value, list):
+                    params[key] = ','.join(value)
+                elif isinstance(value, str):
+                    params[key] = value
+            elif key == 'breakdowns':
+                # Accept both list and string formats - Facebook API accepts comma-separated strings
+                if isinstance(value, list):
+                    params[key] = ','.join(value)
+                elif isinstance(value, str):
+                    params[key] = value  # Already comma-separated string
             else:
                 params[key] = value
     return params
@@ -484,7 +513,41 @@ def _build_insights_params(
 # Facebook Account Tools
 @mcp.tool
 def fb_list_ad_accounts(ctx: Context = None) -> Dict:
-    """List all Facebook ad accounts accessible with the current token"""
+    """List all Facebook ad accounts accessible with the current access token.
+    
+    This is typically the first tool to use when working with Facebook Ads. It returns
+    all ad accounts you have access to, including account IDs, names, currency, status,
+    total spend, and current balance.
+    
+    RETURNS:
+        Dictionary containing:
+        {
+            "adaccounts": {
+                "data": [
+                    {
+                        "name": "Account Name",
+                        "account_id": "983991390497437",
+                        "currency": "CHF",
+                        "account_status": 1,  // 1 = active, 101 = disabled/archived
+                        "amount_spent": "12345.67",  // Total lifetime spend
+                        "balance": "1000.00",  // Current account balance
+                        "id": "act_983991390497437"
+                    },
+                    ...
+                ],
+                "paging": {...}  // If pagination is available
+            }
+        }
+    
+    USAGE:
+        - Always use this tool first to get the account_id for other operations
+        - Account status: 1 = Active, 101 = Disabled/Archived
+        - Use account_id (without 'act_' prefix) or id (with 'act_' prefix) in other tools
+        - If you need account details, use fb_get_account_details with the account_id
+    
+    EXAMPLE:
+        "List my Facebook ad accounts" -> Returns all accessible accounts
+    """
     if ctx:
         ctx.info("Fetching Facebook ad accounts...")
     
@@ -504,11 +567,53 @@ def fb_list_ad_accounts(ctx: Context = None) -> Dict:
 
 @mcp.tool
 def fb_get_account_details(act_id: str, fields: Optional[List[str]] = None, ctx: Context = None) -> Dict:
-    """Get detailed information about a Facebook ad account
+    """Get detailed information about a specific Facebook ad account.
     
-    Args:
-        act_id: Ad account ID (with or without 'act_' prefix)
-        fields: List of fields to retrieve (optional)
+    Use this tool to retrieve comprehensive details about a specific ad account,
+    including settings, limits, billing information, and metadata.
+    
+    PARAMETERS:
+    
+    act_id (required):
+        Facebook ad account ID. Can include 'act_' prefix or not.
+        Example: "act_983991390497437" or "983991390497437"
+        Tip: Get account IDs from fb_list_ad_accounts first
+    
+    fields (optional):
+        List of specific fields to retrieve. If not provided, returns default fields:
+        - name, account_id, currency, account_status, amount_spent, balance
+        - business_name, created_time, timezone_name
+        
+        AVAILABLE FIELDS:
+        - Basic: name, account_id, currency, account_status, timezone_name
+        - Financial: amount_spent, balance, spend_cap, funding_source_details
+        - Business: business_name, business_id, business
+        - Settings: age, media_agency, partner, tax_id_status, disable_reason
+        - Timestamps: created_time, updated_time
+    
+    RETURNS:
+        Dictionary with account details:
+        {
+            "name": "Account Name",
+            "account_id": "983991390497437",
+            "currency": "CHF",
+            "account_status": 1,
+            "amount_spent": "12345.67",
+            "balance": "1000.00",
+            "business_name": "Business Name",
+            "created_time": "2020-01-15T10:30:00+0000",
+            "timezone_name": "America/New_York",
+            ...
+        }
+    
+    USAGE:
+        - Use this after fb_list_ad_accounts to get more details about a specific account
+        - Account status codes: 1 = Active, 101 = Disabled, 2 = Unsettled, 3 = Pending Risk Review
+        - Check account_status before attempting to run campaigns or insights
+    
+    EXAMPLE:
+        "Get details for account 983991390497437"
+        "Show me the balance and status for act_983991390497437"
     """
     if ctx:
         ctx.info(f"Fetching details for Facebook account {act_id}...")
@@ -535,13 +640,81 @@ def fb_get_campaigns(
     effective_status: Optional[List[str]] = None,
     ctx: Context = None
 ) -> Dict:
-    """Get campaigns for a Facebook ad account
+    """Get campaigns for a Facebook ad account with filtering options.
     
-    Args:
-        act_id: Ad account ID
-        fields: Fields to retrieve
-        limit: Number of results (default 25, max 100)
-        effective_status: Filter by status (e.g., ['ACTIVE', 'PAUSED'])
+    Retrieves a list of campaigns in the specified ad account. Use this to find
+    campaign IDs, check status, view budgets, and get campaign metadata.
+    
+    PARAMETERS:
+    
+    act_id (required):
+        Facebook ad account ID. Can include 'act_' prefix or not.
+        Example: "act_983991390497437" or "983991390497437"
+    
+    fields (optional):
+        List of fields to retrieve. If not provided, returns default fields:
+        - name, status, objective, daily_budget, lifetime_budget
+        - created_time, updated_time, spend_cap
+        
+        COMMON FIELDS:
+        - Identity: id, name, account_id
+        - Status: status, effective_status
+        - Budget: daily_budget, lifetime_budget, spend_cap
+        - Targeting: objective, special_ad_categories
+        - Performance: buy_type, promoted_object
+        - Metadata: created_time, updated_time, start_time, stop_time
+    
+    limit (optional, default: 25):
+        Maximum number of campaigns to return. Range: 1-100
+        Note: Facebook API may return fewer if there are fewer campaigns
+    
+    effective_status (optional):
+        Filter campaigns by their effective status. Use a list of status values.
+        Common values:
+        - "ACTIVE": Currently running
+        - "PAUSED": Manually paused
+        - "DELETED": Deleted campaigns
+        - "ARCHIVED": Archived campaigns
+        - "CAMPAIGN_PAUSED": Campaign-level pause
+        - "ADGROUP_PAUSED": Paused at ad set level
+        
+        Example: effective_status=["ACTIVE", "PAUSED"] to get only active and paused
+    
+    RETURNS:
+        Dictionary containing:
+        {
+            "data": [
+                {
+                    "id": "123456789",
+                    "name": "Campaign Name",
+                    "status": "ACTIVE",
+                    "objective": "OUTCOME_TRAFFIC",
+                    "daily_budget": "5000",  // In cents
+                    "lifetime_budget": "100000",  // In cents
+                    "created_time": "2025-01-15T10:30:00+0000",
+                    "updated_time": "2025-11-03T14:20:00+0000",
+                    ...
+                },
+                ...
+            ],
+            "paging": {...}  // If more results available
+        }
+    
+    USAGE:
+        - Always check effective_status to filter for active campaigns
+        - Budgets are returned in cents (divide by 100 for dollars)
+        - Use campaign IDs from this tool in fb_get_campaign_insights
+        - Default limit is 25; increase if you have many campaigns
+    
+    EXAMPLES:
+        - "Get all active campaigns for account 983991390497437"
+          → effective_status=["ACTIVE"]
+        
+        - "Show me campaigns with budget info for act_983991390497437"
+          → fields=["name", "daily_budget", "lifetime_budget", "status"]
+        
+        - "List the first 50 campaigns"
+          → limit=50
     """
     if ctx:
         ctx.info(f"Fetching campaigns for account {act_id}...")
@@ -578,12 +751,80 @@ def fb_get_campaign_insights(
     fields: Optional[List[str]] = None,
     ctx: Context = None
 ) -> Dict:
-    """Get performance insights for a Facebook campaign
+    """Get performance insights and metrics for a specific Facebook campaign.
     
-    Args:
-        campaign_id: Campaign ID
-        date_preset: Date range (last_7d, last_30d, this_month, lifetime, etc.)
-        fields: Metrics to retrieve
+    Returns key performance metrics like impressions, clicks, spend, CTR, CPC,
+    conversions, and more for the specified campaign over the given date range.
+    
+    PARAMETERS:
+    
+    campaign_id (required):
+        Facebook campaign ID (numeric string, no 'act_' prefix needed).
+        Get campaign IDs from fb_get_campaigns tool.
+        Example: "123456789"
+    
+    date_preset (optional, default: "last_30d"):
+        Predefined date range for the insights. Options:
+        - Short term: "last_7d", "last_14d", "last_28d", "last_30d", "last_90d"
+        - Monthly: "this_month", "last_month"
+        - Quarterly: "this_quarter", "last_quarter"
+        - Yearly: "this_year", "last_year"
+        - "lifetime": All available data
+        
+        NOTE: For custom date ranges, use fb_get_adaccount_insights with time_range parameter
+    
+    fields (optional):
+        List of metrics to retrieve. If not provided, returns default metrics:
+        - impressions, clicks, spend, cpc, cpm, ctr
+        - reach, frequency, actions, conversions
+        
+        COMMON METRICS:
+        - Performance: spend, impressions, clicks, reach, frequency
+        - Rates: ctr (%), cpc ($), cpm ($ per 1000 impressions)
+        - Conversions: conversions, conversion_rate, cost_per_conversion
+        - Engagement: actions, action_values, likes, comments, shares
+        - Video: video_views, video_play_actions (if applicable)
+        - Website: inline_link_clicks, website_ctr, website_clicks
+    
+    RETURNS:
+        Dictionary containing:
+        {
+            "data": [
+                {
+                    "campaign_id": "123456789",
+                    "impressions": "156733",
+                    "clicks": "1234",
+                    "spend": "1018.14",
+                    "ctr": "0.787",
+                    "cpc": "0.826",
+                    "cpm": "6.50",
+                    "reach": "125000",
+                    "frequency": "1.25",
+                    "conversions": "45",
+                    "cost_per_conversion": "22.63",
+                    "date_start": "2025-10-04",
+                    "date_stop": "2025-11-02",
+                    ...
+                }
+            ]
+        }
+    
+    USAGE:
+        - Get campaign_id from fb_get_campaigns first
+        - Use date_preset for quick analysis, or use fb_get_adaccount_insights for custom ranges
+        - Always specify fields you need - default fields may not include everything
+        - For breakdowns (by age, gender, etc.), use fb_get_adaccount_insights with breakdowns parameter
+    
+    EXAMPLES:
+        - "Get performance for campaign 123456789 for last 30 days"
+          → campaign_id="123456789", date_preset="last_30d"
+        
+        - "Show me spend, clicks, and conversions for campaign 123456789 this month"
+          → campaign_id="123456789", date_preset="this_month", 
+            fields=["spend", "clicks", "conversions"]
+        
+        - "Get lifetime performance metrics for campaign 123456789"
+          → campaign_id="123456789", date_preset="lifetime"
     """
     if ctx:
         ctx.info(f"Fetching insights for campaign {campaign_id} ({date_preset})...")
@@ -721,16 +962,16 @@ def fb_get_ads(
 @mcp.tool
 def fb_get_adaccount_insights(
     act_id: str,
-    fields: Optional[List[str]] = None,
+    fields: Optional[Union[List[str], str]] = None,
     date_preset: str = 'last_30d',
     time_range: Optional[Dict[str, str]] = None,
     time_ranges: Optional[List[Dict[str, str]]] = None,
     time_increment: str = 'all_days',
     level: str = 'account',
-    action_attribution_windows: Optional[List[str]] = None,
-    action_breakdowns: Optional[List[str]] = None,
+    action_attribution_windows: Optional[Union[List[str], str]] = None,
+    action_breakdowns: Optional[Union[List[str], str]] = None,
     action_report_time: Optional[str] = None,
-    breakdowns: Optional[List[str]] = None,
+    breakdowns: Optional[Union[List[str], str]] = None,
     default_summary: bool = False,
     use_account_attribution_setting: bool = False,
     use_unified_attribution_setting: bool = True,
@@ -745,13 +986,189 @@ def fb_get_adaccount_insights(
     locale: Optional[str] = None,
     ctx: Context = None
 ) -> Dict:
-    """Retrieves performance insights for a specified Facebook ad account."""
+    """Retrieves performance insights for a specified Facebook ad account with flexible breakdowns and metrics.
+    
+    ⚠️ CRITICAL: DEMOGRAPHIC BREAKDOWNS WORK AT ACCOUNT LEVEL! ⚠️
+    You CAN use gender/age breakdowns at the account level (level="account"). 
+    The API returns demographic breakdowns aggregated across all campaigns in the account.
+    You do NOT need to query individual campaigns - this tool handles account-level breakdowns directly.
+    
+    IMPORTANT USAGE NOTES:
+    - ✅ DEMOGRAPHIC BREAKDOWNS WORK AT ACCOUNT LEVEL: You can use breakdowns=["gender", "age"] with level="account"
+    - ✅ The API aggregates all campaigns automatically - no need to query campaigns individually
+    - When using breakdowns, always specify the fields you need. If no fields are provided, defaults are used.
+    - Date ranges: Use either date_preset OR since/until parameters, not both.
+    - For demographic analysis, use breakdowns=["gender", "age"] or breakdowns="gender,age"
+    - The response contains a 'data' array with one object per breakdown segment (e.g., one per gender/age combination).
+    
+    PARAMETERS:
+    
+    act_id (required): 
+        Facebook ad account ID. Can include 'act_' prefix or not.
+        Example: "act_983991390497437" or "983991390497437"
+    
+    fields (optional):
+        Metrics to retrieve. Can be a list or comma-separated string.
+        Format: ["spend", "impressions", "clicks"] OR "spend,impressions,clicks"
+        
+        COMMON METRICS:
+        - Performance: spend, impressions, clicks, inline_link_clicks, reach, frequency
+        - Rates: ctr (click-through rate), cpc (cost per click), cpm (cost per 1000 impressions), cpp (cost per point)
+        - Conversions: conversions, cost_per_conversion, conversion_rate
+        - Engagement: actions, action_values, likes, comments, shares
+        - Video: video_views, video_play_actions (if applicable)
+        
+        RECOMMENDED FOR BREAKDOWNS:
+        When using demographic breakdowns, include: spend, impressions, clicks (or inline_link_clicks), ctr, cpc
+    
+    breakdowns (optional):
+        Demographic, geographic, or platform breakdowns. Can be a list or comma-separated string.
+        Format: ["gender", "age"] OR "gender,age"
+        
+        ✅ WORKS AT ACCOUNT LEVEL: All breakdowns work with level="account" (default).
+        The API automatically aggregates data across all campaigns, ad sets, and ads.
+        You do NOT need to query individual campaigns - account-level breakdowns are fully supported.
+        
+        DEMOGRAPHIC BREAKDOWNS (WORK AT ACCOUNT LEVEL):
+        - "gender": Breaks down by gender (female, male, unknown) - ACCOUNT LEVEL WORKS
+        - "age": Breaks down by age groups (18-24, 25-34, 35-44, 45-54, 55-64, 65+) - ACCOUNT LEVEL WORKS
+        - Combined: ["gender", "age"] creates segments for each gender/age combination - ACCOUNT LEVEL WORKS
+        - These aggregate ALL campaigns in the account automatically - no manual aggregation needed
+        
+        GEOGRAPHIC BREAKDOWNS:
+        - "country": By country code (US, GB, CA, etc.)
+        - "region": By region
+        - "dma": By Designated Market Area
+        
+        PLATFORM BREAKDOWNS:
+        - "platform": By platform (facebook, instagram, messenger, etc.)
+        - "device_platform": By device (desktop, mobile, etc.)
+        
+        EXAMPLES (ALL WORK AT ACCOUNT LEVEL):
+        - Single: breakdowns=["gender"] or breakdowns="gender" (account-level aggregation)
+        - Multiple: breakdowns=["gender", "age"] or breakdowns="gender,age" (account-level aggregation)
+        - Geographic: breakdowns=["country", "platform"] (account-level aggregation)
+    
+    date_preset (optional, default: "last_30d"):
+        Predefined date range. Options:
+        - "last_7d", "last_14d", "last_28d", "last_30d", "last_90d"
+        - "this_month", "last_month", "this_quarter", "last_quarter"
+        - "this_year", "last_year", "lifetime"
+        
+        NOTE: Do not use date_preset together with since/until parameters.
+    
+    since (optional):
+        Start date in YYYY-MM-DD format. Use with 'until' for custom date range.
+        Example: since="2025-01-01"
+        
+    until (optional):
+        End date in YYYY-MM-DD format. Use with 'since' for custom date range.
+        Example: until="2025-11-03"
+        
+        NOTE: Date range cannot exceed 37 months.
+    
+    level (optional, default: "account"):
+        Data aggregation level. Options: "account", "campaign", "adset", "ad"
+        
+        ✅ IMPORTANT: Demographic breakdowns (gender, age) WORK at account level!
+        - "account" (default): Aggregates all campaigns - breakdowns work here!
+        - "campaign": Per-campaign breakdowns
+        - "adset": Per-ad-set breakdowns  
+        - "ad": Per-ad breakdowns
+        
+        You can use breakdowns=["gender", "age"] with level="account" to get demographic
+        breakdowns aggregated across your entire account. No need to query campaigns individually.
+    
+    action_breakdowns (optional):
+        Breakdown by action types. Options: ["action_type", "action_destination"]
+        Format: ["action_type"] OR "action_type"
+    
+    EXAMPLES:
+    
+    1. Basic account performance:
+       fields=["spend", "impressions", "clicks"], date_preset="last_30d"
+    
+    2. Demographic breakdown by gender (ACCOUNT LEVEL - WORKS!):
+       breakdowns=["gender"], fields=["spend", "impressions", "clicks", "ctr", "cpc"], level="account"
+       This aggregates gender data across ALL campaigns in the account automatically.
+    
+    3. Combined gender and age analysis (ACCOUNT LEVEL - WORKS!):
+       breakdowns=["gender", "age"], fields=["spend", "impressions", "inline_link_clicks", "ctr", "cpc"]
+       This creates segments for each gender/age combination, aggregating all campaigns.
+       Returns one row per combination (e.g., female 25-34, male 18-24, etc.) across the entire account.
+    
+    4. Custom date range with geographic breakdown:
+       breakdowns=["country"], fields=["spend", "impressions"], since="2025-01-01", until="2025-11-03"
+    
+    5. Campaign-level breakdown by platform:
+       level="campaign", breakdowns=["platform"], fields=["spend", "clicks", "ctr"]
+    
+    RETURNS:
+        Dictionary with the following structure:
+        {
+            "data": [
+                {
+                    "spend": "1018.14",
+                    "impressions": "156733",
+                    "clicks": "1234",
+                    "gender": "female",  // if breakdowns includes "gender"
+                    "age": "25-34",      // if breakdowns includes "age"
+                    "date_start": "2025-10-04",
+                    "date_stop": "2025-11-02",
+                    ...other fields...
+                },
+                ...
+            ],
+            "paging": {...}  // if results are paginated
+        }
+        
+        OR if there's an error:
+        {
+            "error": "Error message here",
+            "status_code": 400
+        }
+    
+    COMMON MISTAKES TO AVOID:
+    - ❌ WRONG: "Demographic breakdowns don't work at account level" 
+      ✅ CORRECT: Demographic breakdowns (gender, age) WORK perfectly at account level!
+    
+    - ❌ WRONG: "I need to query each campaign individually for demographics"
+      ✅ CORRECT: Use breakdowns=["gender", "age"] with level="account" - it aggregates automatically!
+    
+    - Don't use date_preset and since/until together - use one or the other
+    - When using breakdowns, always specify fields you need
+    - Don't use too many breakdowns at once (max 2-3 recommended)
+    - For date ranges, use YYYY-MM-DD format (e.g., "2025-01-01", not "01/01/2025")
+    - Account ID should be numeric string, optionally prefixed with "act_"
+    
+    VERIFIED WORKING EXAMPLES:
+    ✅ Account-level gender breakdown: act_id="act_983991390497437", breakdowns=["gender"], level="account"
+    ✅ Account-level age breakdown: act_id="act_983991390497437", breakdowns=["age"], level="account"  
+    ✅ Account-level combined: act_id="act_983991390497437", breakdowns=["gender", "age"], level="account"
+    All of these work and return aggregated demographic data across all campaigns in the account.
+    """
     if ctx:
         ctx.info(f"Fetching ad account insights for {act_id}...")
+        if breakdowns:
+            ctx.info(f"Using breakdowns: {breakdowns}")
     
     access_token = _get_fb_token()
+    if not act_id.startswith('act_'):
+        act_id = f'act_{act_id}'
+    
     url = f"{FB_GRAPH_URL}/{act_id}/insights"
     params = {'access_token': access_token}
+
+    # If breakdowns are used but no fields specified, include common metrics
+    if breakdowns and not fields:
+        # Default fields that work well with demographic breakdowns
+        fields = [
+            'spend', 'impressions', 'clicks', 'inline_link_clicks',
+            'ctr', 'cpc', 'cpm', 'cpp', 'reach', 'frequency',
+            'actions', 'action_values', 'conversions', 'cost_per_conversion'
+        ]
+        if ctx:
+            ctx.info(f"No fields specified, using default fields for breakdowns")
 
     params = _build_insights_params(
         params=params,
@@ -779,7 +1196,14 @@ def fb_get_adaccount_insights(
         locale=locale
     )
 
-    return _fb_api_call(url, params)
+    result = _fb_api_call(url, params)
+    
+    # Check for errors and log them
+    if 'error' in result:
+        if ctx:
+            ctx.error(f"API Error: {result['error']}")
+    
+    return result
 
 @mcp.tool
 def fb_fetch_pagination_url(url: str, ctx: Context = None) -> Dict:
